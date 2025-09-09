@@ -1,0 +1,373 @@
+LIDAR
+cd ~/rplidar_sdk/output/Linux/Release
+python3 lidar_test.py
+
+Camera
+libcamera-vid -t 0 --inline --width 640 --height 480 --framerate 25 --codec h264 --listen -o - | \
+ffmpeg -f h264 -i - -f mpegts udp://192.168.134.192:6000?pkt_size=1316
+192.168.1.36
+HOST = '192.168.70.127' 
+
+ffmpeg -f v4l2 -input_format yuyv422 -framerate 15 -video_size 160x120 -i /dev/video0 \
+    -c:v libx264 -preset ultrafast -tune zerolatency -b:v 200k -maxrate 200k -bufsize 100k \
+    -fflags nobuffer -flags low_delay -analyzeduration 0 -probesize 32 \
+    -f mpegts udp://192.168.153.192:5002?pkt_size=1316
+import subprocess
+import matplotlib.pyplot as plt
+import numpy as np
+import re
+import time
+import threading
+from collections import deque
+
+def parse_simple_grabber_output(line):
+    """Parse different possible output formats from simple_grabber"""
+    line = line.strip()
+    if not line:
+        return None
+    
+    # Skip header/info lines
+    if any(keyword in line.lower() for keyword in ['simple', 'version', 'usage', 'baudrate', 'models', 'channel']):
+        return None
+    
+    # Try different parsing patterns for actual data
+    patterns = [
+        # Pattern 1: "theta: 123.45 Dist: 1234.56 Q: 15"
+        r'theta:\s*(\d+\.?\d*)\s+Dist:\s*(\d+\.?\d*)\s+Q:\s*(\d+)',
+        
+        # Pattern 2: "angle: 123.45 distance: 1234.56 quality: 15"
+        r'angle:\s*(\d+\.?\d*)\s+distance:\s*(\d+\.?\d*)\s+quality:\s*(\d+)',
+        
+        # Pattern 3: Simple format "123.45 1234.56 15"
+        r'^(\d+\.?\d*)\s+(\d+\.?\d*)\s+(\d+)$',
+        
+        # Pattern 4: With labels
+        r'A:\s*(\d+\.?\d*)\s+D:\s*(\d+\.?\d*)\s+Q:\s*(\d+)',
+        
+        # Pattern 5: Bracketed format [angle, distance, quality]
+        r'\[(\d+\.?\d*)[,\s]+(\d+\.?\d*)[,\s]+(\d+)\]'
+    ]
+    
+    for pattern in patterns:
+        match = re.search(pattern, line)
+        if match:
+            try:
+                angle = float(match.group(1))
+                distance = float(match.group(2))
+                quality = int(match.group(3))
+                
+                # Validate ranges for A1M8
+                if 0 <= angle <= 360 and 50 < distance < 8000 and 0 <= quality <= 255:
+                    return angle, distance, quality
+            except (ValueError, IndexError):
+                continue
+    
+    return None
+
+def test_simple_grabber_command(sdk_path, device):
+    """Test different command formats for simple_grabber"""
+    print("🧪 Testing simple_grabber command formats...")
+    
+    # Different command formats to try
+    command_formats = [
+        [f"{sdk_path}/simple_grabber", "--channel", "--serial", device],
+        [f"{sdk_path}/simple_grabber", "--channel", "--serial", device, "115200"],
+        [f"{sdk_path}/simple_grabber", device],
+        [f"{sdk_path}/simple_grabber", device, "115200"],
+        [f"{sdk_path}/simple_grabber", "-c", device],
+        [f"{sdk_path}/simple_grabber", "--serial", device]
+    ]
+    
+    for i, cmd in enumerate(command_formats, 1):
+        print(f"\n  Test {i}: {' '.join(cmd)}")
+        
+        try:
+            process = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                universal_newlines=True
+            )
+            
+            # Read a few lines to see what we get
+            lines_read = 0
+            data_found = False
+            
+            while lines_read < 10:
+                try:
+                    line = process.stdout.readline()
+                    if not line:
+                        break
+                    
+                    lines_read += 1
+                    print(f"    Line {lines_read}: {line.strip()}")
+                    
+                    # Check if this looks like actual data
+                    if parse_simple_grabber_output(line):
+                        data_found = True
+                        print("    ✅ Found parseable data!")
+                        break
+                        
+                except:
+                    break
+            
+            process.terminate()
+            
+            if data_found:
+                print(f"  🎯 Working command found: {' '.join(cmd)}")
+                return cmd
+            else:
+                print(f"  ❌ No data in output")
+                
+        except subprocess.TimeoutExpired:
+            print(f"  ⏱️  Command timed out")
+            try:
+                process.terminate()
+            except:
+                pass
+        except Exception as e:
+            print(f"  ❌ Command failed: {e}")
+    
+    return None
+
+def capture_lidar_data_with_correct_command(cmd, duration=10):
+    """Capture LIDAR data using the correct command format"""
+    print(f"📡 Capturing LIDAR data for {duration} seconds...")
+    print(f"Using command: {' '.join(cmd)}")
+    
+    angles = []
+    distances = []
+    qualities = []
+    
+    try:
+        process = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            universal_newlines=True,
+            bufsize=1
+        )
+        
+        start_time = time.time()
+        line_count = 0
+        valid_points = 0
+        header_lines = 0
+        
+        print("📊 Collecting data...")
+        
+        while time.time() - start_time < duration:
+            try:
+                line = process.stdout.readline()
+                if not line:
+                    break
+                
+                line_count += 1
+                
+                # Show first few lines for debugging
+                if line_count <= 10:
+                    print(f"  Line {line_count}: {line.strip()}")
+                
+                parsed = parse_simple_grabber_output(line)
+                if parsed:
+                    angle, distance, quality = parsed
+                    angles.append(angle)
+                    distances.append(distance)
+                    qualities.append(quality)
+                    valid_points += 1
+                    
+                    if valid_points == 1:
+                        print(f"  🎉 First valid data point found!")
+                    elif valid_points % 50 == 0:
+                        print(f"  ✅ Collected {valid_points} valid points...")
+                else:
+                    # Count header/info lines
+                    if any(keyword in line.lower() for keyword in ['simple', 'version', 'usage', 'baudrate']):
+                        header_lines += 1
+                        
+            except Exception as e:
+                print(f"Error reading line: {e}")
+                continue
+        
+        process.terminate()
+        process.wait()
+        
+        print(f"📈 Collection complete!")
+        print(f"   Total lines read: {line_count}")
+        print(f"   Header/info lines: {header_lines}")
+        print(f"   Valid data points: {valid_points}")
+        
+        return angles, distances, qualities
+        
+    except Exception as e:
+        print(f"❌ Error capturing data: {e}")
+        return [], [], []
+
+def create_lidar_plot(angles, distances, qualities, save_file="rplidar_scan.png"):
+    """Create a comprehensive LIDAR visualization"""
+    if not angles:
+        print("❌ No data to plot!")
+        return
+    
+    # Convert to numpy arrays
+    angles_deg = np.array(angles)
+    distances_mm = np.array(distances)
+    qualities_array = np.array(qualities)
+    
+    # Convert angles to radians for polar plot
+    angles_rad = np.radians(angles_deg)
+    
+    # Create figure with subplots
+    fig = plt.figure(figsize=(20, 12))
+    fig.suptitle(f'RPLidar A1M8 Scan Analysis - {len(angles)} Data Points', fontsize=16)
+    
+    # 1. Polar plot
+    ax1 = fig.add_subplot(2, 3, 1, projection='polar')
+    scatter1 = ax1.scatter(angles_rad, distances_mm, c=qualities_array, 
+                          s=3, cmap='viridis', alpha=0.7)
+    ax1.set_title('Polar View')
+    ax1.set_ylim(0, np.max(distances_mm) * 1.1)
+    plt.colorbar(scatter1, ax=ax1, label='Quality', shrink=0.8)
+    
+    # 2. Cartesian top view
+    ax2 = fig.add_subplot(2, 3, 2)
+    x = distances_mm * np.cos(angles_rad)
+    y = distances_mm * np.sin(angles_rad)
+    scatter2 = ax2.scatter(x, y, c=qualities_array, s=3, cmap='viridis', alpha=0.7)
+    ax2.set_aspect('equal')
+    ax2.grid(True, alpha=0.3)
+    ax2.set_xlabel('X (mm)')
+    ax2.set_ylabel('Y (mm)')
+    ax2.set_title('Top View (Cartesian)')
+    plt.colorbar(scatter2, ax=ax2, label='Quality', shrink=0.8)
+    
+    # 3. Distance vs Angle
+    ax3 = fig.add_subplot(2, 3, 3)
+    ax3.scatter(angles_deg, distances_mm, c=qualities_array, s=2, cmap='viridis', alpha=0.6)
+    ax3.set_xlabel('Angle (degrees)')
+    ax3.set_ylabel('Distance (mm)')
+    ax3.set_title('Distance vs Angle')
+    ax3.grid(True, alpha=0.3)
+    
+    # 4. Distance histogram
+    ax4 = fig.add_subplot(2, 3, 4)
+    ax4.hist(distances_mm, bins=50, alpha=0.7, color='skyblue', edgecolor='black')
+    ax4.set_xlabel('Distance (mm)')
+    ax4.set_ylabel('Count')
+    ax4.set_title('Distance Distribution')
+    ax4.grid(True, alpha=0.3)
+    
+    # 5. Quality histogram
+    ax5 = fig.add_subplot(2, 3, 5)
+    ax5.hist(qualities_array, bins=30, alpha=0.7, color='lightgreen', edgecolor='black')
+    ax5.set_xlabel('Quality')
+    ax5.set_ylabel('Count')
+    ax5.set_title('Quality Distribution')
+    ax5.grid(True, alpha=0.3)
+    
+    # 6. Statistics text
+    ax6 = fig.add_subplot(2, 3, 6)
+    ax6.axis('off')
+    
+    stats_text = f"""
+LIDAR Scan Statistics
+
+Data Points: {len(angles):,}
+
+Distance (mm):
+  Min: {np.min(distances_mm):.1f}
+  Max: {np.max(distances_mm):.1f} 
+  Mean: {np.mean(distances_mm):.1f}
+  Std: {np.std(distances_mm):.1f}
+
+Angle Coverage:
+  Min: {np.min(angles_deg):.1f}°
+  Max: {np.max(angles_deg):.1f}°
+  Range: {np.max(angles_deg) - np.min(angles_deg):.1f}°
+
+Quality:
+  Min: {np.min(qualities_array)}
+  Max: {np.max(qualities_array)}
+  Mean: {np.mean(qualities_array):.1f}
+  
+Scan Completeness:
+  Expected 360° coverage
+  Actual: {np.max(angles_deg) - np.min(angles_deg):.1f}°
+  Coverage: {((np.max(angles_deg) - np.min(angles_deg))/360*100):.1f}%
+
+Data Quality:
+  Points with Q>10: {np.sum(qualities_array > 10):,}
+  High quality ratio: {(np.sum(qualities_array > 10)/len(qualities_array)*100):.1f}%
+    """
+    
+    ax6.text(0.1, 0.9, stats_text, transform=ax6.transAxes, fontsize=12,
+             verticalalignment='top', fontfamily='monospace',
+             bbox=dict(boxstyle="round,pad=0.5", facecolor="lightgray", alpha=0.8))
+    
+    plt.tight_layout()
+    plt.savefig(save_file, dpi=300, bbox_inches='tight')
+    print(f"📁 Plot saved as '{save_file}'")
+    plt.show()
+
+def main():
+    import sys
+    import os
+    
+    print("🎯 RPLidar A1M8 Data Analysis Tool")
+    print("=" * 50)
+    
+    # Configuration
+    current_dir = os.getcwd()
+    sdk_path = "/home/sarvagyasingh/rplidar_workspace/rplidar_sdk/sdk/rplidar_sdk"
+    device = "/dev/ttyUSB0"
+    duration = 10  # seconds
+    
+    # Parse command line arguments
+    if len(sys.argv) > 1:
+        try:
+            duration = int(sys.argv[1])
+        except ValueError:
+            print("Usage: python3 lidar_plotter.py [duration_seconds]")
+            sys.exit(1)
+    
+    print(f"📡 SDK Path: {sdk_path}")
+    print(f"🔌 Device: {device}")
+    print(f"⏱️  Duration: {duration} seconds")
+    
+    # Check if simple_grabber exists
+    grabber_path = f"{sdk_path}/output/Linux/Release/simple_grabber"
+    if not os.path.exists(grabber_path):
+        print(f"❌ simple_grabber not found at {grabber_path}")
+        print("💡 Make sure you've built the SDK and are in the correct directory")
+        sys.exit(1)
+    
+    # Test command formats to find the working one
+    working_cmd = test_simple_grabber_command(sdk_path, device)
+    
+    if not working_cmd:
+        print("❌ Could not find working simple_grabber command")
+        print("💡 Try running manually:")
+        print("   ./simple_grabber --channel --serial /dev/ttyUSB0")
+        print("   ./simple_grabber --channel --serial /dev/ttyUSB0 115200")
+        return
+    
+    print(f"\n🎯 Using working command: {' '.join(working_cmd)}")
+    
+    # Capture data using the working command
+    angles, distances, qualities = capture_lidar_data_with_correct_command(working_cmd, duration)
+    
+    if angles:
+        # Create visualization
+        create_lidar_plot(angles, distances, qualities)
+        print("✅ Analysis complete!")
+    else:
+        print("❌ No data captured. Try:")
+        print("1. Check LIDAR power LED")
+        print("2. Check permissions: sudo chmod 666 /dev/ttyUSB0")
+        print("3. Test manually: ./simple_grabber --channel --serial /dev/ttyUSB0")
+
+if __name__ == "__main__":
+    main()
+
+
+
+yeshwanth@indiastemfoundation.org    
